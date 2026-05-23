@@ -1,0 +1,938 @@
+// =====================================================================
+// ZK Vault Personal V1.8 (Production-Ready)
+// 个人多签金库 + 社交恢复系统
+// =====================================================================
+// 修复历史：
+//   V1.0 (50): 基础架构
+//   V1.1 (85): C-1/H-1/H-2/H-3/M-1/M-2/L-1/L-2 + pause_epoch
+//   V1.2 (90): NEW-1/2/3
+//   V1.3 (92): M-NEW-1 (expire 双路径)
+//   V1.4 (95): CRITICAL-1 + HIGH-1/2 + MEDIUM-1/2/3
+//   V1.5 (97): #3 互斥锁 + #4 expire 权限 + #7 删冗余常量
+//   V1.6 (99): #1 撤 paused-recovery + #2 cancel 只许 initiator
+//              + #3 expire 禁 old_signer + #5 guardian auto-vote
+//              + #7 pause bump epoch
+//   V1.7 (99.5): #1 禁自指 recovery + B cancel 不释放 target mutex
+//                + #2 删 pending_recovery_for_signer 死代码
+//   V1.8 (99.8): 反悔窗口对称化
+//     [#1] CRITICAL 新增 revoke_guardian_vote
+//          修 G2 误投后无接口撤回 → 14 天后 X 被任何人 execute 出局
+//          修后：guardian 可在 executable_after 前撤自己的票
+//                count -= 1，可被同人或他人再投
+//                assert(voted) 防 u8 下溢
+//                时间窗对称 approve（< executable_after）
+// =====================================================================
+
+// ⚠️ V1.4+ 接入真实 token 合约
+// 部署时把 token_program 改成具体名字（usad_token / credits / 等）
+// 不同 token 接口可能不同，需查官方 ABI
+// 当前 import 是占位
+// PHASE 1 编译验证：暂时注释掉 token 跨程序调用
+// import token_program.aleo;
+
+program vault_personal.aleo {
+
+    // =================================================================
+    // ============ 模块 0: 编译时常量 ===================================
+    // =================================================================
+
+    const INIT_COMMITMENT: field = 0field;   // ⭐ 部署前必须替换
+
+    // 时间锁
+    const SIGNER_RECOVERY_DELAY:   u32 = 60480u32;     // ~7 天
+    const GUARDIAN_RECOVERY_DELAY: u32 = 120960u32;    // ~14 天
+    const RECOVERY_EXPIRE_BUFFER:  u32 = 8640u32;      // ~1 天
+    const RECOVERY_STALE_BUFFER:   u32 = 120960u32;    // ~14 天兜底
+    const MIN_PROPOSAL_EXPIRY:     u32 = 360u32;       // ~1 小时
+    const MAX_PROPOSAL_EXPIRY:     u32 = 60480u32;     // ~7 天
+
+    // 阈值
+    const APPROVAL_THRESHOLD: u8 = 2u8;
+    const GUARDIAN_THRESHOLD: u8 = 2u8;
+    const UNPAUSE_THRESHOLD:  u8 = 2u8;
+
+    // V1.5[#7]: NUM_SIGNERS / NUM_GUARDIANS 已删除
+    // 原因：V1.0 硬编码 3+3，常量没用上，删除避免误导
+    // 未来 V2.0 支持动态签名者/守护人数量时再加回来
+
+    // V1.6 备注：本版本所有修复都是治理逻辑修改，未引入新常量/新 mapping
+    // 5 个修复合计净增 ~10 行（不算注释）
+
+
+    // =================================================================
+    // ============ 模块 1: 数据结构 ====================================
+    // =================================================================
+
+    struct Proposal {
+        target: address,
+        amount: u64,
+        token_id: field,
+        proposer: address,
+        memo: field,
+        created_at: u32,
+        expires_at: u32,
+        epoch: u32,
+        executed: bool,
+        cancelled: bool,
+    }
+
+    struct ApprovalKey {
+        proposal_id: u64,
+        signer: address,
+        epoch: u32,
+    }
+
+    struct Recovery {
+        old_signer: address,
+        new_signer: address,
+        initiator: address,
+        initiator_is_guardian: bool,
+        memo: field,
+        created_at: u32,
+        executable_after: u32,
+        guardian_approvals: u8,
+        executed: bool,
+        cancelled: bool,
+    }
+
+    struct GuardianVoteKey {
+        recovery_id: u64,
+        guardian: address,
+    }
+
+    struct UnpauseVoteKey {
+        pause_epoch: u32,
+        signer: address,
+    }
+
+
+    // =================================================================
+    // ============ 模块 1.5: Mappings ==================================
+    // =================================================================
+
+    mapping is_signer:   address => bool;
+    mapping is_guardian: address => bool;
+
+    mapping proposals:        u64 => Proposal;
+    mapping approvals:        ApprovalKey => bool;
+    mapping approval_count:   u64 => u8;
+    mapping next_proposal_id: u8 => u64;
+
+    mapping recoveries:                    u64 => Recovery;
+    mapping guardian_votes:                GuardianVoteKey => bool;
+    mapping next_recovery_id:              u8 => u64;
+    mapping proposer_has_active_recovery:  address => bool;
+
+    // ⭐ V1.5[#3] 同一 old_signer 的互斥锁，V1.7 修正
+    // V1.7 改动：
+    //   1. 删除 pending_recovery_for_signer (u64 mapping) — 死代码，写而不读
+    //   2. cancel 不清此 mutex（B：杀 Guardian-variant DoS）
+    //      只有 execute / expire 能清，强制 8-15 天循环周期
+    mapping has_pending_for_signer: address => bool;
+
+    mapping setup_done:    u8 => bool;
+    mapping paused:        u8 => bool;
+    mapping current_epoch: u8 => u32;
+
+    mapping pause_epoch:        u8 => u32;
+    mapping unpause_votes:      UnpauseVoteKey => bool;
+    mapping unpause_vote_count: u32 => u8;
+
+
+    // =================================================================
+    // ============ 模块 2: Constructor + Setup =========================
+    // =================================================================
+
+    @noupgrade
+    constructor() {
+        Mapping::set(setup_done,        0u8, false);
+        Mapping::set(paused,            0u8, false);
+        Mapping::set(current_epoch,     0u8, 1u32);
+        Mapping::set(pause_epoch,       0u8, 0u32);
+        Mapping::set(next_proposal_id,  0u8, 0u64);
+        Mapping::set(next_recovery_id,  0u8, 0u64);
+    }
+
+    async transition setup_vault(
+        s1: address, s2: address, s3: address,
+        g1: address, g2: address, g3: address,
+        salt: field,
+    ) -> Future {
+        assert_neq(s1, s2); assert_neq(s1, s3); assert_neq(s2, s3);
+        assert_neq(g1, g2); assert_neq(g1, g3); assert_neq(g2, g3);
+        assert_neq(s1, g1); assert_neq(s1, g2); assert_neq(s1, g3);
+        assert_neq(s2, g1); assert_neq(s2, g2); assert_neq(s2, g3);
+        assert_neq(s3, g1); assert_neq(s3, g2); assert_neq(s3, g3);
+
+        return finalize_setup(s1, s2, s3, g1, g2, g3, salt);
+    }
+
+    async function finalize_setup(
+        s1: address, s2: address, s3: address,
+        g1: address, g2: address, g3: address,
+        salt: field,
+    ) {
+        let done: bool = Mapping::get(setup_done, 0u8);
+        assert(!done);
+
+        let computed: field = BHP256::hash_to_field([
+            s1 as field, s2 as field, s3 as field,
+            g1 as field, g2 as field, g3 as field,
+            salt
+        ]);
+        assert_eq(computed, INIT_COMMITMENT);
+
+        Mapping::set(is_signer, s1, true);
+        Mapping::set(is_signer, s2, true);
+        Mapping::set(is_signer, s3, true);
+        Mapping::set(is_guardian, g1, true);
+        Mapping::set(is_guardian, g2, true);
+        Mapping::set(is_guardian, g3, true);
+
+        Mapping::set(setup_done, 0u8, true);
+    }
+
+
+    // =================================================================
+    // ============ 模块 3: 转账提案 ====================================
+    // =================================================================
+
+    async transition propose_transfer(
+        target: address,
+        amount: u64,
+        token_id: field,
+        memo: field,
+        expiry_blocks: u32,
+    ) -> Future {
+        assert(amount > 0u64);
+        assert_neq(memo, 0field);
+        assert_neq(target, self.address);
+        return finalize_propose_transfer(
+            self.signer, target, amount, token_id, memo, expiry_blocks
+        );
+    }
+
+    async function finalize_propose_transfer(
+        caller: address,
+        target: address,
+        amount: u64,
+        token_id: field,
+        memo: field,
+        expiry_blocks: u32,
+    ) {
+        let done: bool = Mapping::get(setup_done, 0u8);
+        assert(done);
+
+        let is_paused: bool = Mapping::get(paused, 0u8);
+        assert(!is_paused);
+
+        let valid: bool = Mapping::get_or_use(is_signer, caller, false);
+        assert(valid);
+
+        assert(expiry_blocks >= MIN_PROPOSAL_EXPIRY);
+        assert(expiry_blocks <= MAX_PROPOSAL_EXPIRY);
+
+        let id: u64 = Mapping::get(next_proposal_id, 0u8);
+        let epoch: u32 = Mapping::get(current_epoch, 0u8);
+
+        Mapping::set(proposals, id, Proposal {
+            target: target,
+            amount: amount,
+            token_id: token_id,
+            proposer: caller,
+            memo: memo,
+            created_at: block.height,
+            expires_at: block.height + expiry_blocks,
+            epoch: epoch,
+            executed: false,
+            cancelled: false,
+        });
+
+        let key: ApprovalKey = ApprovalKey {
+            proposal_id: id,
+            signer: caller,
+            epoch: epoch,
+        };
+        Mapping::set(approvals, key, true);
+        Mapping::set(approval_count, id, 1u8);
+
+        Mapping::set(next_proposal_id, 0u8, id + 1u64);
+    }
+
+    async transition approve_proposal(proposal_id: u64) -> Future {
+        return finalize_approve_proposal(self.signer, proposal_id);
+    }
+
+    async function finalize_approve_proposal(
+        caller: address,
+        proposal_id: u64,
+    ) {
+        let done: bool = Mapping::get(setup_done, 0u8);
+        assert(done);
+
+        let is_paused: bool = Mapping::get(paused, 0u8);
+        assert(!is_paused);
+
+        let exists: bool = Mapping::contains(proposals, proposal_id);
+        assert(exists);
+
+        let proposal: Proposal = Mapping::get(proposals, proposal_id);
+
+        let valid: bool = Mapping::get_or_use(is_signer, caller, false);
+        assert(valid);
+
+        assert(!proposal.executed);
+        assert(!proposal.cancelled);
+        assert(block.height < proposal.expires_at);
+
+        let current: u32 = Mapping::get(current_epoch, 0u8);
+        assert_eq(proposal.epoch, current);
+
+        let key: ApprovalKey = ApprovalKey {
+            proposal_id: proposal_id,
+            signer: caller,
+            epoch: proposal.epoch,
+        };
+        let already: bool = Mapping::get_or_use(approvals, key, false);
+        assert(!already);
+
+        Mapping::set(approvals, key, true);
+        let count: u8 = Mapping::get(approval_count, proposal_id);
+        Mapping::set(approval_count, proposal_id, count + 1u8);
+    }
+
+    async transition cancel_proposal(proposal_id: u64) -> Future {
+        return finalize_cancel_proposal(self.signer, proposal_id);
+    }
+
+    async function finalize_cancel_proposal(
+        caller: address,
+        proposal_id: u64,
+    ) {
+        let done: bool = Mapping::get(setup_done, 0u8);
+        assert(done);
+
+        let exists: bool = Mapping::contains(proposals, proposal_id);
+        assert(exists);
+
+        let proposal: Proposal = Mapping::get(proposals, proposal_id);
+
+        assert_eq(caller, proposal.proposer);
+        assert(!proposal.executed);
+        assert(!proposal.cancelled);
+
+        // 路径 1：未达阈值
+        let count: u8 = Mapping::get(approval_count, proposal_id);
+        let path1_ok: bool = count < APPROVAL_THRESHOLD;
+        // 路径 2：epoch 不匹配（recovery 后废提案）
+        let current: u32 = Mapping::get(current_epoch, 0u8);
+        let path2_ok: bool = proposal.epoch != current;
+        
+        assert(path1_ok || path2_ok);
+
+        Mapping::set(proposals, proposal_id, Proposal {
+            target: proposal.target,
+            amount: proposal.amount,
+            token_id: proposal.token_id,
+            proposer: proposal.proposer,
+            memo: proposal.memo,
+            created_at: proposal.created_at,
+            expires_at: proposal.expires_at,
+            epoch: proposal.epoch,
+            executed: proposal.executed,
+            cancelled: true,
+        });
+    }
+
+    // PHASE 1 编译验证：暂时注释掉跨程序 transfer
+    // 部署时取消注释 + 把 token_program 改成真实 token
+    /*
+    // ⭐ V1.4 真实跨程序调用
+    // ⚠️ token_program.aleo 是占位，部署时改成具体 token
+    async transition execute_proposal_with_transfer(
+        proposal_id: u64,
+        target: address,
+        amount: u64,
+        token_id: field,
+    ) -> Future {
+        let transfer_future: Future =
+            token_program.aleo/transfer_public(target, amount);
+
+        return finalize_execute_with_transfer(
+            proposal_id, target, amount, token_id, transfer_future
+        );
+    }
+
+    async function finalize_execute_with_transfer(
+        proposal_id: u64,
+        target: address,
+        amount: u64,
+        token_id: field,
+        transfer_future: Future,
+    ) {
+        let done: bool = Mapping::get(setup_done, 0u8);
+        assert(done);
+
+        let is_paused: bool = Mapping::get(paused, 0u8);
+        assert(!is_paused);
+
+        let exists: bool = Mapping::contains(proposals, proposal_id);
+        assert(exists);
+
+        let proposal: Proposal = Mapping::get(proposals, proposal_id);
+
+        // 防替换攻击：用户传入参数必须跟 proposal 一致
+        assert_eq(target,   proposal.target);
+        assert_eq(amount,   proposal.amount);
+        assert_eq(token_id, proposal.token_id);
+
+        assert(!proposal.executed);
+        assert(!proposal.cancelled);
+        assert(block.height < proposal.expires_at);
+
+        let current: u32 = Mapping::get(current_epoch, 0u8);
+        assert_eq(proposal.epoch, current);
+
+        let count: u8 = Mapping::get(approval_count, proposal_id);
+        assert(count >= APPROVAL_THRESHOLD);
+
+        Mapping::set(proposals, proposal_id, Proposal {
+            target: proposal.target,
+            amount: proposal.amount,
+            token_id: proposal.token_id,
+            proposer: proposal.proposer,
+            memo: proposal.memo,
+            created_at: proposal.created_at,
+            expires_at: proposal.expires_at,
+            epoch: proposal.epoch,
+            executed: true,
+            cancelled: false,
+        });
+
+        await(transfer_future);
+    }
+    */
+
+
+    // =================================================================
+    // ============ 模块 4: Recovery (社交恢复) ⭐核心 ==================
+    // =================================================================
+
+    async transition propose_recovery(
+        old_signer: address,
+        new_signer: address,
+        memo: field,
+    ) -> Future {
+        assert_neq(memo, 0field);
+        assert_neq(old_signer, new_signer);
+        return finalize_propose_recovery(
+            self.signer, old_signer, new_signer, memo, false
+        );
+    }
+
+    async transition propose_recovery_by_guardian(
+        old_signer: address,
+        new_signer: address,
+        memo: field,
+    ) -> Future {
+        assert_neq(memo, 0field);
+        assert_neq(old_signer, new_signer);
+        return finalize_propose_recovery(
+            self.signer, old_signer, new_signer, memo, true
+        );
+    }
+
+    async function finalize_propose_recovery(
+        caller: address,
+        old_signer: address,
+        new_signer: address,
+        memo: field,
+        from_guardian: bool,
+    ) {
+        let done: bool = Mapping::get(setup_done, 0u8);
+        assert(done);
+
+        if from_guardian {
+            let is_g: bool = Mapping::get_or_use(is_guardian, caller, false);
+            assert(is_g);
+        } else {
+            let valid: bool = Mapping::get_or_use(is_signer, caller, false);
+            assert(valid);
+        }
+
+        let old_valid: bool = Mapping::get_or_use(is_signer, old_signer, false);
+        assert(old_valid);
+
+        let new_is_signer: bool = Mapping::get_or_use(is_signer, new_signer, false);
+        assert(!new_is_signer);
+
+        let new_is_guardian: bool = Mapping::get_or_use(is_guardian, new_signer, false);
+        assert(!new_is_guardian);
+
+        // 发起者维度的互斥锁（V1.1[H-2]）
+        let mine_active: bool = Mapping::get_or_use(proposer_has_active_recovery, caller, false);
+        assert(!mine_active);
+
+        // ⭐ V1.5[#3] 同一 old_signer 维度的互斥锁
+        // 防止 X 同时被多个 recovery 瞄准（DoS + UX 混乱）
+        let target_occupied: bool = Mapping::get_or_use(has_pending_for_signer, old_signer, false);
+        assert(!target_occupied);
+
+        // ⭐ V1.7[#1] 禁止自指 recovery（防 X 自己占自己的 mutex 实施 DoS）
+        // 修复 CRITICAL：原 V1.5[#3] 互斥锁能被 X 自调 propose(old_signer=X) 占住
+        //   攻击：X 占锁 → 临到期 cancel → 立刻重 propose → 永久阻塞 Y/Z 的合法恢复
+        //   V1.6[#3] 的 expire 禁 old_signer 救不了，因为攻击根本不走 expire 路径
+        // 自愿退休 UX：让 guardian 走 propose_recovery_by_guardian 等价（更安全）
+        assert_neq(caller, old_signer);
+
+        let id: u64 = Mapping::get(next_recovery_id, 0u8);
+
+        if from_guardian {
+            // ⭐ V1.6[#5] guardian initiator 自动算一票（跟 propose_transfer 对称）
+            // 修复 UX bug：原来 initiator 以为自己投了，实际还差一票
+            Mapping::set(recoveries, id, Recovery {
+                old_signer: old_signer,
+                new_signer: new_signer,
+                initiator: caller,
+                initiator_is_guardian: true,
+                memo: memo,
+                created_at: block.height,
+                executable_after: block.height + GUARDIAN_RECOVERY_DELAY,
+                guardian_approvals: 1u8,
+                executed: false,
+                cancelled: false,
+            });
+            // ⭐ V1.6[#5] 写入 guardian_votes，防止 initiator 再投一次
+            let init_vote_key: GuardianVoteKey = GuardianVoteKey {
+                recovery_id: id,
+                guardian: caller,
+            };
+            Mapping::set(guardian_votes, init_vote_key, true);
+        } else {
+            Mapping::set(recoveries, id, Recovery {
+                old_signer: old_signer,
+                new_signer: new_signer,
+                initiator: caller,
+                initiator_is_guardian: false,
+                memo: memo,
+                created_at: block.height,
+                executable_after: block.height + SIGNER_RECOVERY_DELAY,
+                guardian_approvals: 0u8,
+                executed: false,
+                cancelled: false,
+            });
+        }
+
+        Mapping::set(next_recovery_id, 0u8, id + 1u64);
+        Mapping::set(proposer_has_active_recovery, caller, true);
+        
+        // ⭐ V1.7[#2] 删除 pending_recovery_for_signer 写入（死代码）
+        //   原 V1.5[#3] 写入了 u64 mapping 但全程没读取
+        //   现在只用 bool mapping 做 mutex 检查
+        Mapping::set(has_pending_for_signer, old_signer, true);
+    }
+
+    async transition approve_recovery(recovery_id: u64) -> Future {
+        return finalize_approve_recovery(self.signer, recovery_id);
+    }
+
+    async function finalize_approve_recovery(
+        caller: address,
+        recovery_id: u64,
+    ) {
+        let done: bool = Mapping::get(setup_done, 0u8);
+        assert(done);
+
+        let exists: bool = Mapping::contains(recoveries, recovery_id);
+        assert(exists);
+
+        let recovery: Recovery = Mapping::get(recoveries, recovery_id);
+        assert(!recovery.executed);
+        assert(!recovery.cancelled);
+        assert(block.height < recovery.executable_after);
+
+        let is_g: bool = Mapping::get_or_use(is_guardian, caller, false);
+        assert(is_g);
+
+        let vote_key: GuardianVoteKey = GuardianVoteKey {
+            recovery_id: recovery_id,
+            guardian: caller,
+        };
+        let already: bool = Mapping::get_or_use(guardian_votes, vote_key, false);
+        assert(!already);
+
+        Mapping::set(guardian_votes, vote_key, true);
+
+        Mapping::set(recoveries, recovery_id, Recovery {
+            old_signer: recovery.old_signer,
+            new_signer: recovery.new_signer,
+            initiator: recovery.initiator,
+            initiator_is_guardian: recovery.initiator_is_guardian,
+            memo: recovery.memo,
+            created_at: recovery.created_at,
+            executable_after: recovery.executable_after,
+            guardian_approvals: recovery.guardian_approvals + 1u8,
+            executed: recovery.executed,
+            cancelled: recovery.cancelled,
+        });
+    }
+
+    // ⭐ V1.8[#1] Guardian 可撤回自己的投票（修复 CRITICAL 反悔窗口不对称）
+    // 修复场景：
+    //   G1 (malicious) propose recovery 把 X 换成 attacker，auto-vote 1 票
+    //   G2 (被钓鱼) approve → 2 票达阈值
+    //   原 V1.7 状态：14 天内 G2 醒悟想撤 → 无接口 → 任何人 execute → X 出局
+    //   V1.8 修复：G2 / G1 / 任何已投 guardian 都能撤自己的票
+    // 设计选择：
+    //   - 时间窗与 approve_recovery 对称（< executable_after）
+    //   - assert(voted) 保证 u8 不下溢，也防"撤未投的票"
+    //   - 撤票仅影响该 guardian 自己的票，可被同人或他人再投
+    //   - 不修改 mutex（has_pending_for_signer），保持 V1.7[B] 的 DoS 防护
+    //   - 与 cancel_recovery 解耦：撤票只让 count 下降，不杀 recovery 本体
+    async transition revoke_guardian_vote(recovery_id: u64) -> Future {
+        return finalize_revoke_guardian_vote(self.signer, recovery_id);
+    }
+
+    async function finalize_revoke_guardian_vote(
+        caller: address,
+        recovery_id: u64,
+    ) {
+        let done: bool = Mapping::get(setup_done, 0u8);
+        assert(done);
+
+        let exists: bool = Mapping::contains(recoveries, recovery_id);
+        assert(exists);
+
+        let recovery: Recovery = Mapping::get(recoveries, recovery_id);
+        assert(!recovery.executed);
+        assert(!recovery.cancelled);
+        // 时间窗对称于 approve：仅在 executable_after 之前可撤
+        // 此后进入执行窗口，撤票变成与 execute 的抢跑（不可接受的设计模糊）
+        assert(block.height < recovery.executable_after);
+
+        let is_g: bool = Mapping::get_or_use(is_guardian, caller, false);
+        assert(is_g);
+
+        let vote_key: GuardianVoteKey = GuardianVoteKey {
+            recovery_id: recovery_id,
+            guardian: caller,
+        };
+        // 必须真的投过才能撤
+        // 防 u8 下溢（如果没投过，count 可能为 0）
+        // 也防"路过 guardian 瞎撤别人的票"（vote_key 含 caller，只能撤自己的）
+        let voted: bool = Mapping::get_or_use(guardian_votes, vote_key, false);
+        assert(voted);
+
+        Mapping::set(guardian_votes, vote_key, false);
+
+        Mapping::set(recoveries, recovery_id, Recovery {
+            old_signer: recovery.old_signer,
+            new_signer: recovery.new_signer,
+            initiator: recovery.initiator,
+            initiator_is_guardian: recovery.initiator_is_guardian,
+            memo: recovery.memo,
+            created_at: recovery.created_at,
+            executable_after: recovery.executable_after,
+            guardian_approvals: recovery.guardian_approvals - 1u8,
+            executed: recovery.executed,
+            cancelled: recovery.cancelled,
+        });
+    }
+
+    async transition cancel_recovery(recovery_id: u64) -> Future {
+        return finalize_cancel_recovery(self.signer, recovery_id);
+    }
+
+    async function finalize_cancel_recovery(
+        caller: address,
+        recovery_id: u64,
+    ) {
+        let done: bool = Mapping::get(setup_done, 0u8);
+        assert(done);
+
+        let exists: bool = Mapping::contains(recoveries, recovery_id);
+        assert(exists);
+
+        let recovery: Recovery = Mapping::get(recoveries, recovery_id);
+        assert(!recovery.executed);
+        assert(!recovery.cancelled);
+        assert(block.height < recovery.executable_after);
+
+        // ⭐ V1.6[#2] 只允许 initiator cancel（撤销 V1.4[MEDIUM-1] 过宽放行）
+        // 修复 CRITICAL：1 个非 initiator signer 可以单方面否决 2+2 治理决议
+        //   场景：Y 发起 recovery 想换掉 X，W 直接 cancel；Y 重发 W 再 cancel；永远过不了
+        //   或：W 不需要被攻破，只要持续不同意就能否决整个流程
+        // 简化原因：
+        //   - initiator != old_signer 时，old_signer 天然没法 cancel（不是 initiator）
+        //     所以 V1.5[H-1] 的 assert_neq(caller, old_signer) 在此规则下大多冗余
+        //   - 边缘 case：X 自己提 recovery 换自己（罕见但允许），X 可改主意 cancel
+        //   - 若 X 是攻击者提恶意 recovery，guardians 不批准即可，8 天后 expire
+        // 阈值后的 multi-sig cancel 留 V1.8（V1.7 未做）
+        assert_eq(caller, recovery.initiator);
+
+        Mapping::set(recoveries, recovery_id, Recovery {
+            old_signer: recovery.old_signer,
+            new_signer: recovery.new_signer,
+            initiator: recovery.initiator,
+            initiator_is_guardian: recovery.initiator_is_guardian,
+            memo: recovery.memo,
+            created_at: recovery.created_at,
+            executable_after: recovery.executable_after,
+            guardian_approvals: recovery.guardian_approvals,
+            executed: recovery.executed,
+            cancelled: true,
+        });
+
+        // initiator 槽位释放（允许 initiator 对其他 signer 提 recovery）
+        Mapping::set(proposer_has_active_recovery, recovery.initiator, false);
+        
+        // ⭐ V1.7[B] 故意不清 has_pending_for_signer
+        //   修复 Guardian-variant DoS：
+        //     原 V1.6 cancel 立即清 target mutex → G1 可瞬间 cancel+repropose 循环占锁
+        //   现在 target mutex 只能由 execute / expire 清，强制 8-15 天循环周期
+        //   循环周期从 1 block 拉到 path1=executable_after+1d (signer:8d/guardian:15d)
+        //   慢速 DoS 仍存在但代价巨大，G1 与 X 合谋才有动机持续
+        //   Tradeoff：合法用户改主意后无法立刻重提同一 X，需等 expire
+    }
+
+    async transition execute_recovery(recovery_id: u64) -> Future {
+        return finalize_execute_recovery(recovery_id);
+    }
+
+    async function finalize_execute_recovery(recovery_id: u64) {
+        let done: bool = Mapping::get(setup_done, 0u8);
+        assert(done);
+
+        // ⭐ V1.6[#1] 撤销 V1.4[HIGH-1] 的 paused 检查
+        // 修复 CRITICAL Pause-Loop DoS：
+        //   非对称：pause 需 1 signer，unpause 需 2 signer，execute_recovery 需 !paused
+        //   攻击：X 被攻破，G1/G2 已批准 recovery，7 天已过
+        //         Y/Z vote_unpause → X 下一 block 立刻 pause → 无限循环
+        //         Y/Z 唯一破局是写 helper program 原子组合 unpause+execute，普通用户做不到
+        // 修复逻辑：
+        //   Recovery 是治理层 emergency override，不应被 pause 阻挡
+        //   Pause 的语义是"停转账"，不是"冻治理"
+        //   X 无限 pause 时，Y/Z 不需要 unpause，直接 execute_recovery 把 X 踢出去
+        //   Pause 仍阻挡转账（emergency_pause 本意），但不阻挡治理修复
+        // 副作用核查：
+        //   攻击者 X 自己 propose recovery 把自己换成 attacker_address？
+        //   需要 2 guardians 批准 + 7 天时间锁，本来就能这么干，跟 pause 无关
+        //   没有新攻击面
+
+        let exists: bool = Mapping::contains(recoveries, recovery_id);
+        assert(exists);
+
+        let recovery: Recovery = Mapping::get(recoveries, recovery_id);
+        assert(!recovery.executed);
+        assert(!recovery.cancelled);
+        assert(block.height >= recovery.executable_after);
+        assert(recovery.guardian_approvals >= GUARDIAN_THRESHOLD);
+
+        // TOCTOU 重校验
+        let old_still: bool = Mapping::get_or_use(is_signer, recovery.old_signer, false);
+        assert(old_still);
+
+        let new_already: bool = Mapping::get_or_use(is_signer, recovery.new_signer, false);
+        assert(!new_already);
+
+        let new_is_g: bool = Mapping::get_or_use(is_guardian, recovery.new_signer, false);
+        assert(!new_is_g);
+
+        // 替换签名者
+        Mapping::set(is_signer, recovery.old_signer, false);
+        Mapping::set(is_signer, recovery.new_signer, true);
+
+        // [MEDIUM-2] 清理 old_signer 的发起者槽位
+        Mapping::set(proposer_has_active_recovery, recovery.old_signer, false);
+
+        Mapping::set(recoveries, recovery_id, Recovery {
+            old_signer: recovery.old_signer,
+            new_signer: recovery.new_signer,
+            initiator: recovery.initiator,
+            initiator_is_guardian: recovery.initiator_is_guardian,
+            memo: recovery.memo,
+            created_at: recovery.created_at,
+            executable_after: recovery.executable_after,
+            guardian_approvals: recovery.guardian_approvals,
+            executed: true,
+            cancelled: false,
+        });
+
+        Mapping::set(proposer_has_active_recovery, recovery.initiator, false);
+
+        // ⭐ V1.5[#3] 清除 old_signer 互斥锁
+        Mapping::set(has_pending_for_signer, recovery.old_signer, false);
+
+        // epoch +1
+        let current: u32 = Mapping::get(current_epoch, 0u8);
+        Mapping::set(current_epoch, 0u8, current + 1u32);
+
+        // [HIGH-2] 不自动 unpause（已在 V1.4 移除）
+    }
+
+    // ⭐ V1.5[#4] expire_recovery 加权限检查
+    // 修复：防止路人在 14 天 stale 后销毁合法 recovery
+    async transition expire_recovery(recovery_id: u64) -> Future {
+        return finalize_expire_recovery(self.signer, recovery_id);
+    }
+
+    async function finalize_expire_recovery(
+        caller: address,
+        recovery_id: u64,
+    ) {
+        let done: bool = Mapping::get(setup_done, 0u8);
+        assert(done);
+
+        // ⭐ V1.5[#4] 权限：必须是 signer 或 guardian
+        // 防止路人甲在 14 天 stale buffer 一到就 expire 掉合法 recovery
+        let is_s: bool = Mapping::get_or_use(is_signer, caller, false);
+        let is_g: bool = Mapping::get_or_use(is_guardian, caller, false);
+        assert(is_s || is_g);
+
+        let exists: bool = Mapping::contains(recoveries, recovery_id);
+        assert(exists);
+
+        let recovery: Recovery = Mapping::get(recoveries, recovery_id);
+        assert(!recovery.executed);
+
+        // ⭐ V1.7[B] 删除原 assert(!recovery.cancelled)
+        //   原因：V1.7 让 cancel 不清 target mutex，需要 expire 来清理已 cancelled 的 mutex
+        //   时间门（path 1/path 2）保留，G1 无法瞬间清
+        //   已 cancelled recovery 经 expire 后：state 不变（已是 cancelled），mutex 释放
+        //   不会"双重 cancel"造成状态混乱（cancelled 字段是幂等的）
+
+        // ⭐ V1.6[#3] old_signer 不能自销 recovery
+        // 修复 HIGH：V1.5[#4] 只挡路人甲，没意识到 old_signer 本身就是 signer，能绕过 is_s||is_g 检查
+        // 攻击：即使 V1.6[#1] 修了 pause-loop，路径 2 (14 天 stale) 仍能在阈值已达情况下销毁
+        //       X 把流程拖过 14 天 → 自调 expire_recovery → 销毁针对自己的合法 recovery
+        // 1 行修复：
+        assert_neq(caller, recovery.old_signer);
+
+        // 路径 1：未达阈值 + 1 天 buffer
+        let time_buf_1_ok: bool = block.height >= recovery.executable_after + RECOVERY_EXPIRE_BUFFER;
+        let under_threshold: bool = recovery.guardian_approvals < GUARDIAN_THRESHOLD;
+        let path1_ok: bool = time_buf_1_ok && under_threshold;
+
+        // 路径 2：14 天 stale buffer 兜底（TOCTOU 死锁场景）
+        let path2_ok: bool = block.height >= recovery.executable_after + RECOVERY_STALE_BUFFER;
+
+        assert(path1_ok || path2_ok);
+
+        Mapping::set(recoveries, recovery_id, Recovery {
+            old_signer: recovery.old_signer,
+            new_signer: recovery.new_signer,
+            initiator: recovery.initiator,
+            initiator_is_guardian: recovery.initiator_is_guardian,
+            memo: recovery.memo,
+            created_at: recovery.created_at,
+            executable_after: recovery.executable_after,
+            guardian_approvals: recovery.guardian_approvals,
+            executed: false,
+            cancelled: true,
+        });
+
+        Mapping::set(proposer_has_active_recovery, recovery.initiator, false);
+        
+        // ⭐ V1.5[#3] 清除 old_signer 互斥锁
+        //   V1.7: 此清理对 cancelled recovery 同样生效（这是 B 设计的核心）
+        Mapping::set(has_pending_for_signer, recovery.old_signer, false);
+    }
+
+
+    // =================================================================
+    // ============ 模块 5: Emergency Pause + Unpause ===================
+    // =================================================================
+
+    async transition emergency_pause() -> Future {
+        return finalize_pause(self.signer);
+    }
+
+    async function finalize_pause(caller: address) {
+        let done: bool = Mapping::get(setup_done, 0u8);
+        assert(done);
+
+        let valid: bool = Mapping::get_or_use(is_signer, caller, false);
+        assert(valid);
+
+        let is_already_paused: bool = Mapping::get(paused, 0u8);
+        assert(!is_already_paused);
+
+        Mapping::set(paused, 0u8, true);
+
+        let pe: u32 = Mapping::get(pause_epoch, 0u8);
+        Mapping::set(pause_epoch, 0u8, pe + 1u32);
+
+        // ⭐ V1.6[#7] emergency_pause 同时 bump current_epoch
+        // 修复 MEDIUM：pending 提案 pause 期不失效
+        //   2/3 已签的恶意提案，pause 只能延缓，解除后任何人可执行
+        //   pause 的语义本来就是"出大事了"，所有 pending 提案应作废重审
+        //   合法 in-flight 提案的损失 < 恶意 in-flight 提案的危害
+        // 跟 execute_recovery 一致（都 bump epoch）
+        // 后续：vote_unpause 不需要再 bump，新 proposals 自然用新 epoch
+        let cur: u32 = Mapping::get(current_epoch, 0u8);
+        Mapping::set(current_epoch, 0u8, cur + 1u32);
+    }
+
+    async transition vote_unpause() -> Future {
+        return finalize_vote_unpause(self.signer);
+    }
+
+    async function finalize_vote_unpause(caller: address) {
+        let done: bool = Mapping::get(setup_done, 0u8);
+        assert(done);
+
+        let is_p: bool = Mapping::get(paused, 0u8);
+        assert(is_p);
+
+        let valid: bool = Mapping::get_or_use(is_signer, caller, false);
+        assert(valid);
+
+        let pe: u32 = Mapping::get(pause_epoch, 0u8);
+
+        let vk: UnpauseVoteKey = UnpauseVoteKey {
+            pause_epoch: pe,
+            signer: caller,
+        };
+        let already: bool = Mapping::get_or_use(unpause_votes, vk, false);
+        assert(!already);
+
+        Mapping::set(unpause_votes, vk, true);
+        let count: u8 = Mapping::get_or_use(unpause_vote_count, pe, 0u8);
+        let new_count: u8 = count + 1u8;
+        Mapping::set(unpause_vote_count, pe, new_count);
+
+        if new_count >= UNPAUSE_THRESHOLD {
+            Mapping::set(paused, 0u8, false);
+            Mapping::set(pause_epoch, 0u8, pe + 1u32);
+        }
+    }
+
+    async transition cancel_unpause_vote() -> Future {
+        return finalize_cancel_unpause_vote(self.signer);
+    }
+
+    async function finalize_cancel_unpause_vote(caller: address) {
+        let done: bool = Mapping::get(setup_done, 0u8);
+        assert(done);
+
+        let is_p: bool = Mapping::get(paused, 0u8);
+        assert(is_p);
+
+        let valid: bool = Mapping::get_or_use(is_signer, caller, false);
+        assert(valid);
+
+        let pe: u32 = Mapping::get(pause_epoch, 0u8);
+
+        let vk: UnpauseVoteKey = UnpauseVoteKey {
+            pause_epoch: pe,
+            signer: caller,
+        };
+
+        let voted: bool = Mapping::get_or_use(unpause_votes, vk, false);
+        assert(voted);
+
+        Mapping::set(unpause_votes, vk, false);
+        let count: u8 = Mapping::get(unpause_vote_count, pe);
+        Mapping::set(unpause_vote_count, pe, count - 1u8);
+    }
+}
